@@ -48,7 +48,14 @@ jobs:
           if gh release view "v$VERSION" > /dev/null 2>&1; then stop "Version $VERSION is already out. Run this again with a higher number."; fi
           # The secret is one value: password, a colon, then the key file as text.
           VALUE="$(printf '%s' "$SIGNING_KEY" | tr -d '[:space:]')"
-          [[ "$VALUE" == *:* && ${#VALUE} -gt 1000 ]] || stop "SIGNING_KEY does not hold the key yet. Open make-signing-key.html, press Copy my key, and paste it at Settings > Secrets and variables > Actions > SIGNING_KEY."
+          # Say what kind of thing was saved, never the value itself.
+          FIX="Open make-signing-key.html in Chrome, press Copy my key, and paste it at Settings > Secrets and variables > Actions > SIGNING_KEY."
+          [[ -n "$VALUE" ]] || stop "SIGNING_KEY is empty. $FIX"
+          [[ "$VALUE" != placeholder* ]] || stop "SIGNING_KEY still holds the placeholder. $FIX"
+          [[ "$VALUE" != http* && "$VALUE" != file:* ]] || stop "SIGNING_KEY holds a web address, not the key. $FIX"
+          if [[ "$VALUE" != *:* && ${#VALUE} -gt 1000 ]]; then stop "SIGNING_KEY holds a key without its password, from the older key page. $FIX"; fi
+          [[ "$VALUE" == *:* ]] || stop "SIGNING_KEY holds some short text, not the key. $FIX"
+          [[ ${#VALUE} -gt 1000 ]] || stop "SIGNING_KEY holds only part of the key. $FIX"
           PASSWORD="${VALUE%%:*}"
           echo "::add-mask::$PASSWORD"
           printf '%s' "${VALUE#*:}" | base64 -d > "$RUNNER_TEMP/squares.p12" 2> /dev/null || stop "SIGNING_KEY was not copied in full. Copy and paste it again."
