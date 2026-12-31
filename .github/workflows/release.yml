@@ -1,0 +1,96 @@
+# Every upload to main is tested and test-built.
+# To publish: Actions > Release the app > Run workflow. The signed app then appears under Releases.
+name: Release the app
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version number, such as 1.0.1. Each release needs a higher one.
+        required: true
+        default: 1.0.0
+      notes:
+        description: What's new (optional)
+        required: false
+permissions:
+  contents: write
+concurrency:
+  group: release
+jobs:
+  app:
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Build and publish' || 'Test build' }}
+    runs-on: ubuntu-latest
+    env:
+      RELEASE: ${{ github.event_name == 'workflow_dispatch' }}
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+
+      - name: Check the version number and signing key
+        if: env.RELEASE == 'true'
+        env:
+          KEY: ${{ secrets.SIGNING_KEY }}
+          PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          stop() { echo "::error::$1"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]{1,2}\.[0-9]{1,2}$ ]] || stop "The version must look like 1.0.1. You typed: $VERSION"
+          [ -n "$KEY" ] && [ -n "$PASSWORD" ] || stop "Add SIGNING_KEY and SIGNING_PASSWORD first, under Settings > Secrets and variables > Actions."
+          if gh release view "v$VERSION" > /dev/null 2>&1; then stop "Version $VERSION is already out. Run this again with a higher number."; fi
+          printf '%s' "$KEY" | base64 -d > "$RUNNER_TEMP/squares.p12" || stop "SIGNING_KEY was not copied in full. Copy it again."
+          keytool -list -storetype PKCS12 -keystore "$RUNNER_TEMP/squares.p12" -storepass "$PASSWORD" -alias squares > /dev/null 2>&1 || stop "SIGNING_PASSWORD does not open SIGNING_KEY. Copy both again."
+
+      - name: Set the version
+        if: env.RELEASE == 'true'
+        run: npm version "$VERSION" --no-git-tag-version --allow-same-version
+      - run: npm ci
+      - run: npm test
+      - run: npm run sync
+
+      - name: Test build
+        if: env.RELEASE != 'true'
+        working-directory: android
+        run: bash ./gradlew assembleRelease
+
+      - name: Build the signed app
+        if: env.RELEASE == 'true'
+        working-directory: android
+        env:
+          SQUARES_STORE_FILE: ${{ runner.temp }}/squares.p12
+          SQUARES_STORE_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          SQUARES_KEY_ALIAS: squares
+          SQUARES_KEY_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          bash ./gradlew assembleRelease
+          rm "$RUNNER_TEMP/squares.p12"
+          cp app/build/outputs/apk/release/app-release.apk ../squares.apk
+
+      - name: Check the signature
+        if: env.RELEASE == 'true'
+        run: |
+          TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          "$TOOLS/apksigner" verify --print-certs squares.apk
+
+      - name: Publish it under Releases
+        if: env.RELEASE == 'true'
+        env:
+          NOTES: ${{ inputs.notes }}
+        run: |
+          {
+            if [ -n "$NOTES" ]; then printf '%s\n\n' "$NOTES"; fi
+            echo "Download **squares.apk** below on your Android phone and open it. To update, install it over the old version. Your habits stay."
+            echo
+            echo "SHA-256: \`$(sha256sum squares.apk | cut -d' ' -f1)\`"
+          } > notes.md
+          gh release create "v$VERSION" squares.apk --target "$GITHUB_SHA" --title "Squares $VERSION" --notes-file notes.md

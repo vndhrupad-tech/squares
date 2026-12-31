@@ -1,0 +1,11 @@
+{
+  "appId": "site.dhrupad.squares",
+  "appName": "Squares - Habit Tracker",
+  "webDir": "www",
+  "backgroundColor": "#000000",
+  "android": { "backgroundColor": "#000000" },
+  "plugins": {
+    "SystemBars": { "insetsHandling": "css", "initialViewportFitValueHint": "cover", "style": "DARK" },
+    "LocalNotifications": { "smallIcon": "ic_stat_square", "iconColor": "#7EE95F" }
+  }
+}

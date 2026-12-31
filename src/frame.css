@@ -1,0 +1,6 @@
+/* Phone frame, browser preview only */
+#phone{height:100%}#phone>i,.clock{display:none}
+@media(min-width:520px){html,body{background:#e9e9ea}body{display:grid;grid-template-rows:100%;place-items:center}
+#phone{position:relative;width:404px;height:880px;flex:none;border-radius:46px;overflow:hidden;box-shadow:0 0 0 9px #0c0a09,0 0 0 11px #6d6d72,0 34px 60px -18px #0008;transform:scale(var(--fit,1));--safe-area-inset-top:38px;--safe-area-inset-bottom:20px}
+#phone,#phone *{--st:38px;--sb:20px}
+#phone>i,.clock{display:block;position:absolute;z-index:9;pointer-events:none}.cam{width:13px;height:13px;border-radius:50%;background:#050403;left:50%;top:13px;margin-left:-6px}.clock{left:28px;top:10px;font-size:15px;font-weight:600;mix-blend-mode:difference;color:#fff}.pillbar{width:124px;height:4px;border-radius:2px;background:#8b8b90;left:50%;bottom:8px;margin-left:-62px}}

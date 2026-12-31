@@ -1,0 +1,8 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Squares - Habit Tracker</string>
+    <!-- The short name under the icon, where a long one would be cut off -->
+    <string name="title_activity_main">Squares</string>
+    <string name="package_name">site.dhrupad.squares</string>
+    <string name="custom_url_scheme">site.dhrupad.squares</string>
+</resources>
