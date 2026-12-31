@@ -1,5 +1,8 @@
 # Every upload to main is tested and test-built.
 # To publish: Actions > Release the app > Run workflow. The signed app then appears under Releases.
+#
+# The signing key lives in a hidden draft release named "signing-key", which only people with write
+# access can see. The first release makes it. Never publish or delete that draft.
 name: Release the app
 on:
   push:
@@ -13,21 +16,33 @@ on:
       notes:
         description: What's new (optional)
         required: false
-permissions:
-  contents: write
+permissions: {}
 concurrency:
   group: release
 jobs:
   app:
-    name: ${{ github.event_name == 'workflow_dispatch' && 'Build and publish' || 'Test build' }}
+    name: Test and build
     runs-on: ubuntu-latest
+    # Read only: nothing that runs here can see the hidden draft.
+    permissions:
+      contents: read
     env:
       RELEASE: ${{ github.event_name == 'workflow_dispatch' }}
       VERSION: ${{ inputs.version }}
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v7
+      - name: Check the version number
+        if: env.RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          stop() { echo "::error::$1"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]{1,2}\.[0-9]{1,2}$ ]] || stop "The version must look like 1.0.1. You typed: $VERSION"
+          if gh release view "v$VERSION" > /dev/null 2>&1; then stop "Version $VERSION is already out. Run this again with a higher number."; fi
 
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -38,65 +53,98 @@ jobs:
           java-version: 21
           cache: gradle
 
-      - name: Check the version number and signing key
-        if: env.RELEASE == 'true'
-        env:
-          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-        run: |
-          stop() { echo "::error::$1"; exit 1; }
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]{1,2}\.[0-9]{1,2}$ ]] || stop "The version must look like 1.0.1. You typed: $VERSION"
-          if gh release view "v$VERSION" > /dev/null 2>&1; then stop "Version $VERSION is already out. Run this again with a higher number."; fi
-          # The secret is one value: password, a colon, then the key file as text.
-          VALUE="$(printf '%s' "$SIGNING_KEY" | tr -d '[:space:]')"
-          # Say what kind of thing was saved, never the value itself.
-          FIX="Open make-signing-key.html in Chrome, press Copy my key, and paste it at Settings > Secrets and variables > Actions > SIGNING_KEY."
-          [[ -n "$VALUE" ]] || stop "SIGNING_KEY is empty. $FIX"
-          [[ "$VALUE" != placeholder* ]] || stop "SIGNING_KEY still holds the placeholder. $FIX"
-          [[ "$VALUE" != http* && "$VALUE" != file:* ]] || stop "SIGNING_KEY holds a web address, not the key. $FIX"
-          if [[ "$VALUE" != *:* && ${#VALUE} -gt 1000 ]]; then stop "SIGNING_KEY holds a key without its password, from the older key page. $FIX"; fi
-          [[ "$VALUE" == *:* ]] || stop "SIGNING_KEY holds some short text, not the key. $FIX"
-          [[ ${#VALUE} -gt 1000 ]] || stop "SIGNING_KEY holds only part of the key. $FIX"
-          PASSWORD="${VALUE%%:*}"
-          echo "::add-mask::$PASSWORD"
-          printf '%s' "${VALUE#*:}" | base64 -d > "$RUNNER_TEMP/squares.p12" 2> /dev/null || stop "SIGNING_KEY was not copied in full. Copy and paste it again."
-          keytool -list -storetype PKCS12 -keystore "$RUNNER_TEMP/squares.p12" -storepass "$PASSWORD" -alias squares > /dev/null 2>&1 || stop "SIGNING_KEY was not copied in full. Copy and paste it again."
-
       - name: Set the version
         if: env.RELEASE == 'true'
         run: npm version "$VERSION" --no-git-tag-version --allow-same-version
       - run: npm ci
       - run: npm test
       - run: npm run sync
-
-      - name: Test build
-        if: env.RELEASE != 'true'
+      - name: Build the app
         working-directory: android
         run: bash ./gradlew assembleRelease
 
-      - name: Build the signed app
+      - name: Hand the unsigned app to the next job
         if: env.RELEASE == 'true'
-        working-directory: android
-        env:
-          SQUARES_STORE_FILE: ${{ runner.temp }}/squares.p12
-          SQUARES_KEY_ALIAS: squares
-          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-        run: |
-          SQUARES_STORE_PASSWORD="$(printf '%s' "${SIGNING_KEY%%:*}" | tr -d '[:space:]')"
-          SQUARES_KEY_PASSWORD="$SQUARES_STORE_PASSWORD"
-          export SQUARES_STORE_PASSWORD SQUARES_KEY_PASSWORD
-          unset SIGNING_KEY
-          bash ./gradlew assembleRelease
-          rm "$RUNNER_TEMP/squares.p12"
-          cp app/build/outputs/apk/release/app-release.apk ../squares.apk
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-app
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Check the signature
-        if: env.RELEASE == 'true'
+  publish:
+    name: Sign and publish
+    needs: app
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned-app
+
+      - name: Get the signing key
         run: |
-          TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-          "$TOOLS/apksigner" verify --print-certs squares.apk
+          umask 077
+          stop() { echo "::error::$1"; exit 1; }
+          FILE=squares-signing-key.txt
+          KEYS="$RUNNER_TEMP/keys"
+          mkdir -p "$KEYS"
+          # "draft asset-id" for the release that holds the key. A failed lookup stops here, so it never counts as "no key".
+          find_key() { gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.tag_name == "signing-key") | "\(.draft) \([.assets[] | select(.name == "squares-signing-key.txt") | .id][0] // "none")"'; }
+          fetch() { gh api -H "Accept: application/octet-stream" "repos/$GH_REPO/releases/assets/$1" > "$2"; }
+
+          FOUND="$(find_key)"
+          if [ -z "$FOUND" ]; then
+            # A new key can't update apps signed with the old one, so only make one before the first release.
+            OUT="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.draft == false) | .tag_name')"
+            [ -z "$OUT" ] || stop "The signing-key draft is missing. Make a new draft release with the tag signing-key and attach your backup of $FILE. A new key would break updates, so none was made."
+            KEY_PASSWORD="$(openssl rand -hex 24)"
+            echo "::add-mask::$KEY_PASSWORD"
+            export KEY_PASSWORD
+            keytool -genkeypair -storetype PKCS12 -keystore "$KEYS/new.p12" -storepass:env KEY_PASSWORD -alias squares -keyalg RSA -keysize 3072 -validity 14600 -dname "CN=Dhrupad" 2> /dev/null
+            {
+              echo "# Squares - Habit Tracker: signing key. Keep it private. Never share, post or publish it."
+              echo "# Without it, the app can't be updated. The line below is the password, a colon, then the key (PKCS12, base64, alias squares)."
+              echo "$KEY_PASSWORD:$(base64 -w0 "$KEYS/new.p12")"
+            } > "$KEYS/$FILE"
+            gh release create signing-key "$KEYS/$FILE" --draft --title "PRIVATE signing key: never publish or delete" --notes "This hidden draft holds the key that signs Squares. Only people with write access to this repository can see it. **Never publish it and never delete it.** Download $FILE once and keep that copy somewhere private." > /dev/null
+            for _ in 1 2 3 4 5 6; do FOUND="$(find_key)"; [ -n "$FOUND" ] && break; sleep 5; done
+            [ -n "$FOUND" ] || stop "The signing key was made but can't be read back. Nothing was published. Run this again."
+            fetch "${FOUND#* }" "$KEYS/check.txt"
+            cmp -s "$KEYS/$FILE" "$KEYS/check.txt" || stop "The saved signing key does not match. Nothing was published. Delete the signing-key draft and run this again."
+            echo "Made a new signing key."
+          fi
+
+          [ "$(printf '%s\n' "$FOUND" | wc -l)" = 1 ] || stop "There is more than one signing-key release. Keep only the original draft."
+          [ "${FOUND%% *}" = true ] || stop "The signing-key release has been published, so the key is no longer private. Turn it back into a draft and get help before releasing."
+          [ "${FOUND#* }" != none ] || stop "The signing-key draft has no $FILE. Attach your backup to it and run this again."
+          fetch "${FOUND#* }" "$KEYS/key.txt"
+          VALUE="$(grep -v '^#' "$KEYS/key.txt" | tr -d '[:space:]')"
+          echo "::add-mask::${VALUE%%:*}"
+          printf '%s' "${VALUE%%:*}" > "$KEYS/password"
+          printf '%s' "${VALUE#*:}" | base64 -d > "$KEYS/squares.p12" || stop "The signing key file is damaged. Replace it with your backup."
+          KEY_PASSWORD="${VALUE%%:*}" keytool -list -storetype PKCS12 -keystore "$KEYS/squares.p12" -storepass:env KEY_PASSWORD -alias squares > /dev/null 2>&1 || stop "The signing key file is damaged. Replace it with your backup."
+          echo "The signing key is ready."
+
+      - name: Sign the app
+        run: |
+          KEYS="$RUNNER_TEMP/keys"
+          TOOLS="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 | sort -V | tail -1)"
+          "$TOOLS/zipalign" -f -p 4 app-release-unsigned.apk aligned.apk
+          "$TOOLS/apksigner" sign --ks "$KEYS/squares.p12" --ks-type PKCS12 --ks-key-alias squares --ks-pass "file:$KEYS/password" --out squares.apk aligned.apk
+          rm -r "$KEYS"
+          "$TOOLS/apksigner" verify --verbose --print-certs squares.apk
+          "$TOOLS/aapt2" dump badging squares.apk > about.txt
+          grep -E "^(package|application-label:|minSdkVersion|targetSdkVersion)" about.txt
+          grep -q "^package: name='site.dhrupad.squares' .*versionName='$VERSION'" about.txt || { echo "::error::The app has the wrong name or version. Nothing was published."; exit 1; }
 
       - name: Publish it under Releases
-        if: env.RELEASE == 'true'
         env:
           NOTES: ${{ inputs.notes }}
         run: |
@@ -106,4 +154,4 @@ jobs:
             echo
             echo "SHA-256: \`$(sha256sum squares.apk | cut -d' ' -f1)\`"
           } > notes.md
-          gh release create "v$VERSION" squares.apk --target "$GITHUB_SHA" --title "Squares $VERSION" --notes-file notes.md
+          gh release create "v$VERSION" squares.apk --target "$GITHUB_SHA" --title "Squares $VERSION" --notes-file notes.md --latest
