@@ -41,15 +41,18 @@ jobs:
       - name: Check the version number and signing key
         if: env.RELEASE == 'true'
         env:
-          KEY: ${{ secrets.SIGNING_KEY }}
-          PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
         run: |
           stop() { echo "::error::$1"; exit 1; }
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]{1,2}\.[0-9]{1,2}$ ]] || stop "The version must look like 1.0.1. You typed: $VERSION"
-          [ -n "$KEY" ] && [ -n "$PASSWORD" ] || stop "Add SIGNING_KEY and SIGNING_PASSWORD first, under Settings > Secrets and variables > Actions."
           if gh release view "v$VERSION" > /dev/null 2>&1; then stop "Version $VERSION is already out. Run this again with a higher number."; fi
-          printf '%s' "$KEY" | base64 -d > "$RUNNER_TEMP/squares.p12" || stop "SIGNING_KEY was not copied in full. Copy it again."
-          keytool -list -storetype PKCS12 -keystore "$RUNNER_TEMP/squares.p12" -storepass "$PASSWORD" -alias squares > /dev/null 2>&1 || stop "SIGNING_PASSWORD does not open SIGNING_KEY. Copy both again."
+          # The secret is one value: password, a colon, then the key file as text.
+          VALUE="$(printf '%s' "$SIGNING_KEY" | tr -d '[:space:]')"
+          [[ "$VALUE" == *:* && ${#VALUE} -gt 1000 ]] || stop "SIGNING_KEY does not hold the key yet. Open make-signing-key.html, press Copy my key, and paste it at Settings > Secrets and variables > Actions > SIGNING_KEY."
+          PASSWORD="${VALUE%%:*}"
+          echo "::add-mask::$PASSWORD"
+          printf '%s' "${VALUE#*:}" | base64 -d > "$RUNNER_TEMP/squares.p12" 2> /dev/null || stop "SIGNING_KEY was not copied in full. Copy and paste it again."
+          keytool -list -storetype PKCS12 -keystore "$RUNNER_TEMP/squares.p12" -storepass "$PASSWORD" -alias squares > /dev/null 2>&1 || stop "SIGNING_KEY was not copied in full. Copy and paste it again."
 
       - name: Set the version
         if: env.RELEASE == 'true'
@@ -68,10 +71,13 @@ jobs:
         working-directory: android
         env:
           SQUARES_STORE_FILE: ${{ runner.temp }}/squares.p12
-          SQUARES_STORE_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
           SQUARES_KEY_ALIAS: squares
-          SQUARES_KEY_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
         run: |
+          SQUARES_STORE_PASSWORD="$(printf '%s' "${SIGNING_KEY%%:*}" | tr -d '[:space:]')"
+          SQUARES_KEY_PASSWORD="$SQUARES_STORE_PASSWORD"
+          export SQUARES_STORE_PASSWORD SQUARES_KEY_PASSWORD
+          unset SIGNING_KEY
           bash ./gradlew assembleRelease
           rm "$RUNNER_TEMP/squares.p12"
           cp app/build/outputs/apk/release/app-release.apk ../squares.apk
